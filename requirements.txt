@@ -1,0 +1,5 @@
+python-telegram-bot==21.10
+faster-whisper==1.1.1
+transformers==4.48.3
+sentencepiece==0.2.0
+torch
