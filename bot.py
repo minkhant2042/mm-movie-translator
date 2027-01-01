@@ -1,94 +1,83 @@
-import os
-import tempfile
-import subprocess
+import os, tempfile, subprocess
 from pathlib import Path
-
+from groq import Groq
 from telegram import Update
-from telegram.ext import Application, MessageHandler, ContextTypes, filters
-from faster_whisper import WhisperModel
-from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
-import torch
+from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
-if not BOT_TOKEN:
-    raise RuntimeError("Set BOT_TOKEN as an environment variable before starting the bot.")
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+if not BOT_TOKEN or not GROQ_API_KEY:
+    raise RuntimeError("Set BOT_TOKEN and GROQ_API_KEY as environment variables.")
 
-# Model initialization can take time and needs substantial RAM.
-whisper = WhisperModel("small", device="cpu", compute_type="int8")
-translator_name = "facebook/nllb-200-distilled-600M"
-tokenizer = AutoTokenizer.from_pretrained(translator_name)
-translator = AutoModelForSeq2SeqLM.from_pretrained(translator_name)
-target_id = tokenizer.convert_tokens_to_ids("mya_Mymr")
+client = Groq(api_key=GROQ_API_KEY)
+ASR_MODEL = os.getenv("TRANSCRIPTION_MODEL", "whisper-large-v3-turbo")
+CHAT_MODEL = os.getenv("TRANSLATION_MODEL", "llama-3.3-70b-versatile")
 
-def srt_time(seconds: float) -> str:
-    ms = int(seconds * 1000)
-    h, ms = divmod(ms, 3_600_000)
-    m, ms = divmod(ms, 60_000)
-    s, ms = divmod(ms, 1000)
+PROMPT = """Translate the following Chinese dialogue into natural, concise spoken Burmese.
+Use Yangon urban conversational phrasing, not stiff literal translation. Preserve meaning,
+tone, humor, relationships and names. Do not add explanations or speaker labels.
+Return only the Burmese subtitle line."""
+
+def stamp(seconds):
+    ms = max(0, int(float(seconds) * 1000))
+    h, ms = divmod(ms, 3600000); m, ms = divmod(ms, 60000); s, ms = divmod(ms, 1000)
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
 
-def translate_zh_to_my(text: str) -> str:
-    tokenizer.src_lang = "zho_Hans"
-    inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=512)
-    with torch.no_grad():
-        output = translator.generate(
-            **inputs,
-            forced_bos_token_id=target_id,
-            max_length=256,
-            num_beams=3
-        )
-    return tokenizer.batch_decode(output, skip_special_tokens=True)[0].strip()
+def translate(text):
+    r = client.chat.completions.create(
+        model=CHAT_MODEL, temperature=0.25,
+        messages=[{"role":"system","content":PROMPT},{"role":"user","content":text}]
+    )
+    return (r.choices[0].message.content or "").strip()
 
-async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
-    media = msg.video or msg.document or msg.audio or msg.voice
-    if not media:
-        return
-    status = await msg.reply_text("ဖိုင်ရပါပြီ။ အသံကို စာသားပြောင်းနေပါတယ်…")
-    with tempfile.TemporaryDirectory() as td:
-        source = Path(td) / "input_media"
-        audio = Path(td) / "audio.wav"
-        if msg.video:
-            await msg.video.get_file().download_to_drive(custom_path=str(source))
-        elif msg.audio:
-            await msg.audio.get_file().download_to_drive(custom_path=str(source))
-        elif msg.voice:
-            await msg.voice.get_file().download_to_drive(custom_path=str(source))
-        else:
-            await msg.document.get_file().download_to_drive(custom_path=str(source))
-
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", str(source), "-vn", "-ac", "1", "-ar", "16000", str(audio)],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+def transcribe(path):
+    with open(path, "rb") as f:
+        r = client.audio.transcriptions.create(
+            file=(Path(path).name, f.read()), model=ASR_MODEL, language="zh",
+            response_format="verbose_json", timestamp_granularities=["segment"]
         )
-        segments, _ = whisper.transcribe(str(audio), language="zh", vad_filter=True)
-        entries = []
-        for i, seg in enumerate(segments, 1):
-            original = seg.text.strip()
-            if not original:
-                continue
-            translated = translate_zh_to_my(original)
-            entries.append(f"{len(entries)+1}\n{srt_time(seg.start)} --> {srt_time(seg.end)}\n{translated}\n")
-        if not entries:
-            await status.edit_text("အသံထဲက စကားပြောစာသား မတွေ့ပါဘူး။")
-            return
-        out = Path(td) / "subtitles.srt"
-        out.write_text("\n".join(entries), encoding="utf-8")
-        await status.edit_text("စာတန်းထိုးမူကြမ်း ပြီးပါပြီ။")
-        with out.open("rb") as f:
-            await msg.reply_document(document=f, filename="subtitles.srt")
+    return r.segments or []
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "မင်္ဂလာပါ။ တရုတ်ဗီဒီယိုအပိုင်းကို ပို့ပေးပါ။ "
-        "မြန်မာစာတန်းထိုး SRT မူကြမ်း ပြန်ပို့ပေးပါမယ်။"
-    )
+    await update.message.reply_text("တရုတ်ဗီဒီယိုအပိုင်းတို ပို့ပေးပါ။ တရုတ်စကားပြောသံကို နားထောင်ပြီး မြန်မာ SRT မူကြမ်း ပြန်ပို့ပေးပါမယ်။ ပထမဆုံး ၁–၂ မိနစ်စာနဲ့ စမ်းပါ။")
+
+async def video_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    media = msg.video or msg.document
+    if not media: return
+    name = getattr(media, "file_name", "") or "clip.mp4"
+    if msg.document and not name.lower().endswith((".mp4",".mov",".mkv",".webm")):
+        await msg.reply_text("MP4/MOV/MKV/WEBM video ဖိုင်ကို ပို့ပေးပါ။"); return
+    status = await msg.reply_text("Video ရပါပြီ။ စာတန်းထိုး ဖန်တီးနေပါတယ်…")
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            src, audio, out = Path(td)/"clip", Path(td)/"audio.mp3", Path(td)/"myanmar.srt"
+            await media.get_file().download_to_drive(custom_path=str(src))
+            subprocess.run(["ffmpeg","-y","-i",str(src),"-vn","-ac","1","-ar","16000","-b:a","64k",str(audio)],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            segs = transcribe(str(audio))
+            rows = []
+            for seg in segs:
+                text = (seg.get("text","") if isinstance(seg,dict) else getattr(seg,"text","")).strip()
+                start = seg.get("start",0) if isinstance(seg,dict) else getattr(seg,"start",0)
+                end = seg.get("end",0) if isinstance(seg,dict) else getattr(seg,"end",0)
+                if text:
+                    my = translate(text)
+                    if my: rows.append(f"{len(rows)+1}\n{stamp(start)} --> {stamp(end)}\n{my}\n")
+            if not rows:
+                await status.edit_text("စကားပြောသံ မတွေ့ပါဘူး။ အသံပါတဲ့ video နဲ့ ထပ်စမ်းပါ။"); return
+            out.write_text("\n".join(rows), encoding="utf-8")
+            await status.edit_text("ပြီးပါပြီ။ စာတန်းထိုးမူကြမ်းကို စစ်ဆေးပြင်ဆင်နိုင်ပါတယ်။")
+            with out.open("rb") as f:
+                await msg.reply_document(document=f, filename="myanmar_subtitles.srt")
+    except Exception as e:
+        print(type(e).__name__, str(e))
+        await status.edit_text("လုပ်ဆောင်ရာမှာ အမှားဖြစ်ပါတယ်။ API quota၊ model ရရှိမှု၊ video ဖိုင်အရွယ်အစားကို စစ်ဖို့လိုပါတယ်။")
 
 def main():
     app = Application.builder().token(BOT_TOKEN).build()
-    from telegram.ext import CommandHandler
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(MessageHandler(filters.VIDEO | filters.AUDIO | filters.VOICE | filters.Document.ALL, handle_media))
+    app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, video_handler))
     app.run_polling()
 
 if __name__ == "__main__":
